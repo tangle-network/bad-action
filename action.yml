@@ -1,0 +1,118 @@
+name: 'Browser Agent Tests'
+description: 'Run AI browser tests on your app with the bad CLI'
+branding:
+  icon: 'monitor'
+  color: 'purple'
+
+inputs:
+  api-key:
+    description: 'Browser Agent API key (from browser.tangle.tools/ci-cd)'
+    required: true
+  api-url:
+    description: 'Browser Agent API URL'
+    required: false
+    default: 'https://browser.tangle.tools'
+  suite:
+    description: 'Test suite ID to run'
+    required: false
+  goal:
+    description: 'Plain English test goal (used if no suite specified)'
+    required: false
+  url:
+    description: 'Target URL to test (used with goal)'
+    required: false
+  browsers:
+    description: 'Comma-separated browsers: chromium,firefox,webkit'
+    required: false
+    default: 'chromium'
+  timeout:
+    description: 'Max wait time in seconds (default: 600)'
+    required: false
+    default: '600'
+  cli-version:
+    description: 'bad CLI version to install'
+    required: false
+    default: 'latest'
+
+outputs:
+  run-ids:
+    description: 'Comma-separated run IDs'
+    value: ${{ steps.run.outputs.run-ids }}
+  passed:
+    description: 'Whether all runs passed'
+    value: ${{ steps.run.outputs.passed }}
+  results-url:
+    description: 'URL to view results'
+    value: ${{ steps.run.outputs.results-url }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run browser agent tests
+      id: run
+      shell: bash
+      env:
+        ABD_API_KEY: ${{ inputs.api-key }}
+        ABD_API_URL: ${{ inputs.api-url }}
+        ABD_SUITE: ${{ inputs.suite }}
+        ABD_GOAL: ${{ inputs.goal }}
+        ABD_URL: ${{ inputs.url }}
+        ABD_BROWSERS: ${{ inputs.browsers }}
+        ABD_TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        set -euo pipefail
+
+        # Trigger via API
+        if [ -n "${ABD_SUITE:-}" ]; then
+          BODY="{\"suiteId\":\"$ABD_SUITE\"}"
+        elif [ -n "${ABD_GOAL:-}" ] && [ -n "${ABD_URL:-}" ]; then
+          BODY="{\"goal\":\"$ABD_GOAL\",\"url\":\"$ABD_URL\",\"browsers\":\"$ABD_BROWSERS\"}"
+        else
+          echo "::error::Either 'suite' or both 'goal' and 'url' must be provided"
+          exit 1
+        fi
+
+        TRIGGER_RESP=$(curl -sS -f -X POST "$ABD_API_URL/api/ci/trigger" \
+          -H "Authorization: Bearer $ABD_API_KEY" \
+          -H "Content-Type: application/json" \
+          --data "$BODY")
+
+        RUN_IDS=$(echo "$TRIGGER_RESP" | jq -r '.runIds | join(",")')
+        echo "run-ids=$RUN_IDS" >> "$GITHUB_OUTPUT"
+        echo "Triggered runs: $RUN_IDS"
+
+        # Poll for completion
+        ALL_PASSED=true
+        MAX_POLLS=$(( ABD_TIMEOUT / 10 ))
+
+        for RUN_ID in $(echo "$RUN_IDS" | tr ',' ' '); do
+          echo "::group::Polling run $RUN_ID"
+          for i in $(seq 1 "$MAX_POLLS"); do
+            RESP=$(curl -sS -f "$ABD_API_URL/api/ci/runs/$RUN_ID" \
+              -H "Authorization: Bearer $ABD_API_KEY")
+            STATUS=$(echo "$RESP" | jq -r '.status')
+            TERMINAL=$(echo "$RESP" | jq -r '.isTerminal')
+            echo "[$i] status=$STATUS"
+
+            if [ "$TERMINAL" = "true" ]; then
+              PASSED=$(echo "$RESP" | jq -r '.passed')
+              if [ "$PASSED" != "true" ]; then
+                ALL_PASSED=false
+                ERROR=$(echo "$RESP" | jq -r '.errorMessage // "unknown"')
+                echo "::error::Run $RUN_ID failed: $ERROR"
+              fi
+              break
+            fi
+            sleep 10
+          done
+          echo "::endgroup::"
+        done
+
+        echo "passed=$ALL_PASSED" >> "$GITHUB_OUTPUT"
+        echo "results-url=$ABD_API_URL/runs" >> "$GITHUB_OUTPUT"
+
+        if [ "$ALL_PASSED" != "true" ]; then
+          echo "::error::One or more browser tests failed"
+          exit 1
+        fi
+        echo "All browser tests passed"
