@@ -6,12 +6,11 @@ branding:
 
 inputs:
   api-key:
-    description: 'Browser Agent API key (from browser.tangle.tools/ci-cd)'
+    description: 'Browser Agent API key'
     required: true
   api-url:
     description: 'Browser Agent API URL'
-    required: false
-    default: 'https://browser.tangle.tools'
+    required: true
   suite:
     description: 'Test suite ID to run'
     required: false
@@ -61,6 +60,11 @@ runs:
         ABD_TIMEOUT: ${{ inputs.timeout }}
       run: |
         set -euo pipefail
+
+        if [ -z "${ABD_API_URL:-}" ]; then
+          echo "::error::Set the api-url input to your Browser Agent API URL"
+          exit 1
+        fi
 
         # Trigger via API
         if [ -n "${ABD_SUITE:-}" ]; then
